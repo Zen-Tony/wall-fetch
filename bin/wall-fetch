@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# Buscador / descargador de wallpapers de Wallhaven con fzf + gum
+# Previews con kitty icat (o chafa como respaldo).
+set -uo pipefail
+
+SELF=$(realpath "${BASH_SOURCE[0]}")
+ACCENT=141   # morado
+TITLE="  Wallhaven · wallpapers"
+API="https://wallhaven.cc/api/v1"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wall-fetch"
+CONF="$CONF_DIR/config"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/wall-fetch"
+STATE="$CACHE/state"          # query/página actual para los reload de fzf
+THUMBS="$CACHE/thumbs"
+mkdir -p "$CONF_DIR" "$THUMBS"
+
+# ---------- config ----------
+WALL_DIR="$HOME/Pictures/wallpapers"
+CATEGORIES=111      # general/anime/people  (1 = sí, 0 = no)
+PURITY=100          # sfw/sketchy/nsfw      (sketchy/nsfw requieren API key)
+ATLEAST=1920x1080
+RATIOS=""           # ej: 16x9,21x9
+TOPRANGE=1M         # 1d 3d 1w 1M 3M 6M 1y
+APIKEY=""
+[[ -f $CONF ]] && source "$CONF"
+
+save_conf() {
+  cat > "$CONF" <<EOF
+WALL_DIR="$WALL_DIR"
+CATEGORIES=$CATEGORIES
+PURITY=$PURITY
+ATLEAST="$ATLEAST"
+RATIOS="$RATIOS"
+TOPRANGE=$TOPRANGE
+APIKEY="$APIKEY"
+EOF
+  chmod 600 "$CONF"
+}
+
+# ---------- API ----------
+# Imprime líneas: id \t url_full \t url_thumb \t texto_visible
+# y deja "página/última" en $STATE.page
+fetch_page() { # $1 = sorting, $2 = query, $3 = página, $4 = seed (random)
+  local -a args=(-G -s --max-time 15
+    --data-urlencode "q=$2" --data-urlencode "sorting=$1"
+    --data-urlencode "categories=$CATEGORIES" --data-urlencode "purity=$PURITY"
+    --data-urlencode "page=$3")
+  [[ -n $ATLEAST ]] && args+=(--data-urlencode "atleast=$ATLEAST")
+  [[ -n $RATIOS ]]  && args+=(--data-urlencode "ratios=$RATIOS")
+  [[ $1 == toplist ]] && args+=(--data-urlencode "topRange=$TOPRANGE")
+  [[ -n ${4:-} ]] && args+=(--data-urlencode "seed=$4")
+  [[ -n $APIKEY ]]  && args+=(-H "X-API-Key: $APIKEY")
+
+  curl "${args[@]}" "$API/search" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\t\t\t\033[31mError al contactar Wallhaven (¿límite de peticiones? espera un poco)\033[0m"); sys.exit()
+m = d.get("meta", {})
+with open(sys.argv[1], "w") as f:
+    f.write("%s/%s/%s/%s" % (m.get("current_page", 1), m.get("last_page", 1), m.get("seed") or "", m.get("total", 0)))
+cat = {"general": "\033[34mgeneral\033[0m", "anime": "\033[35manime  \033[0m", "people": "\033[33mpeople \033[0m"}
+pur = {"sfw": "", "sketchy": " \033[33m[sketchy]\033[0m", "nsfw": " \033[31m[nsfw]\033[0m"}
+for w in d.get("data", []):
+    wid, res, path = w["id"], w["resolution"], w["path"]
+    mb = w["file_size"] / 1048576
+    col = (w.get("colors") or [""])[0]
+    sw = ""
+    if col:
+        r, g, b = (int(col[i:i+2], 16) for i in (1, 3, 5))
+        sw = "\033[38;2;%d;%d;%dm██\033[0m " % (r, g, b)
+    txt = "%s\033[1m%s\033[0m  %10s  %s  \033[90m%5.1f MB\033[0m  \033[31m♥\033[0m %d%s" % (
+        sw, wid, res, cat.get(w["category"], w["category"]), mb, w["favorites"], pur.get(w["purity"], ""))
+    print("\t".join([wid, path, w["thumbs"]["large"], txt]))
+' "$STATE.page"
+}
+
+# Precarga miniaturas en segundo plano para que el preview sea instantáneo
+prefetch_thumbs() {
+  awk -F'\t' '$3 != "" {print $1 "\t" $3}' | while IFS=$'\t' read -r id url; do
+    [[ -s $THUMBS/$id.jpg ]] || printf '%s\n%s\n' "$url" "$THUMBS/$id.jpg"
+  done | xargs -r -n2 -P8 sh -c 'curl -s --max-time 10 -o "$2.part" "$1" && mv "$2.part" "$2"' _ \
+    >/dev/null 2>&1 &
+}
+
+# ---------- subcomandos internos (los llama fzf) ----------
+case ${1:-} in
+  __list) # $2 = first|next|prev
+    IFS=$'\t' read -r sorting query < "$STATE"
+    page=1 last=1 seed=""
+    [[ -f $STATE.page ]] && IFS=/ read -r page last seed _ < "$STATE.page"
+    case $2 in
+      first) page=1; seed="" ;;
+      next)  ((page < last)) && ((page++)) ;;
+      prev)  ((page > 1)) && ((page--)) ;;
+    esac
+    out=$(fetch_page "$sorting" "$query" "$page" "$seed")
+    printf '%s\n' "$out" | prefetch_thumbs
+    printf '%s\n' "$out"
+    exit 0 ;;
+
+  __header)
+    IFS=$'\t' read -r sorting query < "$STATE"
+    [[ -f $STATE.page ]] && IFS=/ read -r page last _ total < "$STATE.page"
+    printf 'Página %s/%s · %s resultados · %s%s\n' "${page:-1}" "${last:-1}" "${total:-0}" "$sorting" \
+      "${query:+ · \"$query\"}"
+    printf 'TAB marcar · ENTER descargar · CTRL-N/P página · CTRL-W poner de fondo · CTRL-O abrir web · ESC volver'
+    exit 0 ;;
+
+  __preview) # $2 = id, $3 = url thumb, $4 = archivo local opcional
+    img=${4:-$THUMBS/$2.jpg}
+    if [[ ! -s $img && -n ${3:-} ]]; then
+      curl -s --max-time 10 -o "$img.part" "$3" && mv "$img.part" "$img"
+    fi
+    [[ -s $img ]] || { echo "Sin miniatura"; exit 0; }
+    w=$FZF_PREVIEW_COLUMNS h=$((FZF_PREVIEW_LINES - 2))
+    if [[ $TERM == *kitty* ]] && command -v kitty >/dev/null; then
+      kitty icat --clear --transfer-mode=memory --unicode-placeholder --stdin=no \
+        --place="${w}x${h}@0x0" "$img" | sed '$d' | sed $'$s/$/\e[m/'
+    elif command -v chafa >/dev/null; then
+      chafa -s "${w}x${h}" "$img"
+    else
+      echo "Instala chafa (o usa kitty) para ver previews."
+    fi
+    echo; echo "  https://wallhaven.cc/w/$2"
+    exit 0 ;;
+esac
+
+# ---------- UI ----------
+banner() {
+  clear
+  gum style --border rounded --border-foreground "$ACCENT" --foreground "$ACCENT" \
+    --padding "0 3" --margin "1 2" --bold "$TITLE" "$1"
+}
+
+pause() {
+  echo
+  gum style --faint --margin "0 2" "Presiona cualquier tecla para volver al menú..."
+  read -rsn1
+}
+
+msg() { gum style --foreground "${2:-green}" --margin "0 2" "$1"; }
+
+set_wallpaper() { # $1 = archivo
+  local f=$1
+  if command -v awww >/dev/null; then awww img "$f" --transition-type grow
+  elif command -v swww >/dev/null; then swww img "$f" --transition-type grow
+  elif pgrep -x hyprpaper >/dev/null; then
+    hyprctl hyprpaper preload "$f" >/dev/null
+    hyprctl hyprpaper wallpaper ",$f" >/dev/null
+  elif command -v swaybg >/dev/null; then
+    pkill -x swaybg; setsid -f swaybg -m fill -i "$f" >/dev/null 2>&1
+  elif command -v plasma-apply-wallpaperimage >/dev/null; then plasma-apply-wallpaperimage "$f"
+  elif command -v gsettings >/dev/null && [[ ${XDG_CURRENT_DESKTOP:-} == *GNOME* ]]; then
+    gsettings set org.gnome.desktop.background picture-uri-dark "file://$f"
+    gsettings set org.gnome.desktop.background picture-uri "file://$f"
+  else
+    return 1
+  fi
+}
+
+download() { # stdin = líneas seleccionadas de fzf; imprime rutas descargadas
+  mkdir -p "$WALL_DIR"
+  local id url thumb _ dest
+  while IFS=$'\t' read -r id url thumb _; do
+    [[ $id == ERR || -z $url ]] && continue
+    dest="$WALL_DIR/wallhaven-$id.${url##*.}"
+    if [[ -s $dest ]]; then echo "$dest"; continue; fi
+    if gum spin --spinner dot --spinner.foreground "$ACCENT" --title " Bajando $id..." -- \
+        curl -fsL --max-time 120 -o "$dest.part" "$url"; then
+      mv "$dest.part" "$dest"; echo "$dest"
+    else
+      rm -f "$dest.part"; msg "✗ Falló $id" red >&2
+    fi
+  done
+}
+
+browse() { # $1 = sorting, $2 = query
+  printf '%s\t%s\n' "$1" "$2" > "$STATE"
+  rm -f "$STATE.page"
+  local sel
+  sel=$("$SELF" __list first | fzf --ansi --multi --reverse --height=100% --border=rounded \
+      --delimiter='\t' --with-nth=4 --no-sort \
+      --prompt="Filtrar ❯ " --pointer="▶" --marker="✓" \
+      --header-lines=0 --header="$("$SELF" __header)" \
+      --bind "ctrl-n:reload($SELF __list next)+transform-header($SELF __header)+first" \
+      --bind "ctrl-p:reload($SELF __list prev)+transform-header($SELF __header)+first" \
+      --bind "ctrl-o:execute-silent(xdg-open https://wallhaven.cc/w/{1} >/dev/null 2>&1 &)" \
+      --bind "ctrl-w:execute($SELF __setnow {1} {2})" \
+      --color="prompt:$ACCENT,pointer:$ACCENT,marker:green,border:$ACCENT,header:$ACCENT" \
+      --preview="$SELF __preview {1} {3}" --preview-window='right:55%:border-left')
+  [[ -z $sel ]] && return
+
+  local -a files
+  banner "Descargando $(grep -c . <<<"$sel") wallpaper(s)"
+  mapfile -t files < <(download <<<"$sel")
+  ((${#files[@]})) || { pause; return; }
+  msg "✓ ${#files[@]} guardado(s) en $WALL_DIR"
+  printf '%s\n' "${files[@]##*/}" | gum format -t code
+  echo
+  if gum confirm --selected.background="$ACCENT" "¿Poner $(basename "${files[-1]}") de fondo?"; then
+    set_wallpaper "${files[-1]}" && msg "✓ Fondo aplicado" || \
+      msg "No encontré awww/swww/hyprpaper/swaybg para aplicar el fondo." yellow
+  fi
+  pause
+}
+
+do_search() {
+  banner "Buscar"
+  local q
+  q=$(gum input --placeholder "tags, ej: mountains, cyberpunk city, +anime -girl, id:37" \
+      --prompt "❯ " --prompt.foreground "$ACCENT" --width 60) || return
+  [[ -z $q ]] && return
+  local sort
+  sort=$(gum choose --header "Ordenar por" --cursor="▶ " --cursor.foreground="$ACCENT" \
+      relevance favorites views date_added toplist random) || return
+  browse "$sort" "$q"
+}
+
+do_local() {
+  local sel
+  [[ -d $WALL_DIR ]] || { banner "Mis wallpapers"; msg "Aún no hay descargas." yellow; pause; return; }
+  sel=$(find "$WALL_DIR" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \) \
+      -printf '%T@\t%f\n' | sort -rn | cut -f2 |
+    fzf --reverse --height=100% --border=rounded --prompt="Mis wallpapers ❯ " --pointer="▶" \
+      --header="ENTER poner de fondo · CTRL-D borrar · ESC volver" \
+      --bind "ctrl-d:execute(gum confirm 'Borrar {}?' && rm -f '$WALL_DIR'/{})+reload(find '$WALL_DIR' -maxdepth 1 -type f -printf '%T@\t%f\n' | sort -rn | cut -f2)" \
+      --color="prompt:$ACCENT,pointer:$ACCENT,border:$ACCENT,header:$ACCENT" \
+      --preview="$SELF __preview x '' '$WALL_DIR'/{}" --preview-window='right:60%:border-left')
+  [[ -z $sel ]] && return
+  banner "Fondo"
+  set_wallpaper "$WALL_DIR/$sel" && msg "✓ $sel aplicado" || \
+    msg "No encontré awww/swww/hyprpaper/swaybg para aplicar el fondo." yellow
+  pause
+}
+
+do_settings() {
+  while true; do
+    banner "Ajustes"
+    local c
+    c=$(gum choose --cursor="▶ " --cursor.foreground="$ACCENT" --selected.foreground="$ACCENT" \
+      "Categorías        $CATEGORIES" \
+      "Pureza            $PURITY" \
+      "Resolución mín.   ${ATLEAST:-cualquiera}" \
+      "Aspecto           ${RATIOS:-cualquiera}" \
+      "Rango del top     $TOPRANGE" \
+      "Carpeta           $WALL_DIR" \
+      "API key           $([[ -n $APIKEY ]] && echo '••••••' || echo 'no')" \
+      "Limpiar caché     $(du -sh "$CACHE" 2>/dev/null | cut -f1)" \
+      "← Volver") || return
+    case $c in
+      Categ*)
+        local sel; sel=$(gum choose --no-limit --header "Categorías (ESPACIO marcar)" \
+          --selected="$( [[ ${CATEGORIES:0:1} == 1 ]] && echo -n general,)$( [[ ${CATEGORIES:1:1} == 1 ]] && echo -n anime,)$( [[ ${CATEGORIES:2:1} == 1 ]] && echo people)" \
+          general anime people) || continue
+        CATEGORIES="$(grep -qx general <<<"$sel" && echo 1 || echo 0)$(grep -qx anime <<<"$sel" && echo 1 || echo 0)$(grep -qx people <<<"$sel" && echo 1 || echo 0)"
+        [[ $CATEGORIES == 000 ]] && CATEGORIES=111 ;;
+      Pureza*)
+        local p; p=$(gum choose --header "Pureza" "sfw" "sfw + sketchy" "sketchy" "nsfw (requiere API key)" "todo (requiere API key)") || continue
+        case $p in "sfw") PURITY=100;; "sfw + sketchy") PURITY=110;; sketchy) PURITY=010;; nsfw*) PURITY=001;; todo*) PURITY=111;; esac ;;
+      Resol*)
+        ATLEAST=$(gum choose --header "Resolución mínima" "" 1920x1080 2560x1440 3440x1440 3840x2160) || continue ;;
+      Aspecto*)
+        RATIOS=$(gum input --value "$RATIOS" --placeholder "vacío = cualquiera · ej: 16x9,21x9 · landscape · portrait") || continue ;;
+      Rango*)
+        TOPRANGE=$(gum choose --header "Top de los últimos..." 1d 3d 1w 1M 3M 6M 1y) || continue ;;
+      Carpeta*)
+        local d; d=$(gum input --value "$WALL_DIR") || continue; [[ -n $d ]] && WALL_DIR=${d/#\~/$HOME} ;;
+      API*)
+        APIKEY=$(gum input --password --value "$APIKEY" --placeholder "wallhaven.cc/settings/account") || continue ;;
+      Limpiar*)
+        rm -rf "${THUMBS:?}"/* "$STATE" "$STATE.page"; continue ;;
+      *) return ;;
+    esac
+    save_conf
+  done
+}
+
+# Atajo: poner de fondo directo desde la lista (CTRL-W)
+if [[ ${1:-} == __setnow ]]; then
+  dest=$(printf '%s\t%s\t\t\n' "$2" "$3" | download)
+  [[ -n $dest ]] && { set_wallpaper "$dest" || gum style --foreground yellow "Sin herramienta para aplicar fondo"; }
+  exit 0
+fi
+
+for dep in fzf gum curl python3; do
+  command -v "$dep" >/dev/null || { echo "Falta $dep"; exit 1; }
+done
+
+while true; do
+  banner "Elige una opción"
+  choice=$(gum choose --cursor="▶ " --cursor.foreground="$ACCENT" --selected.foreground="$ACCENT" \
+    "  Buscar" \
+    "  Top" \
+    "  Recientes" \
+    "  Aleatorio" \
+    "  Mis wallpapers" \
+    "  Ajustes" \
+    "  Salir") || exit 0
+  case $choice in
+    *Buscar*)     do_search ;;
+    *Top*)        browse toplist "" ;;
+    *Recientes*)  browse date_added "" ;;
+    *Aleatorio*)  browse random "" ;;
+    *Mis*)        do_local ;;
+    *Ajustes*)    do_settings ;;
+    *)            exit 0 ;;
+  esac
+done
