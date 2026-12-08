@@ -17,6 +17,7 @@ hecho con **fzf** + **gum**, con preview de imágenes en kitty.
 | `CTRL-N/P` | página siguiente / anterior         |
 | `CTRL-W`   | descargar y poner de fondo          |
 | `CTRL-O`   | abrir en wallhaven.cc               |
+| `CTRL-L`   | cambiar vista: lado · arriba · completa |
 | `ESC`      | volver al menú                      |
 
 ## Instalar
