@@ -196,7 +196,7 @@ browse() { # $1 = sorting, $2 = query
       --bind "ctrl-w:execute($SELF __setnow {1} {2})" \
       --color="prompt:$ACCENT,pointer:$ACCENT,marker:green,border:$ACCENT,header:$ACCENT" \
       --preview="$SELF __preview {1} {3}" --preview-window="right:${PREVIEW_SIZE}%:border-left" \
-      --bind "ctrl-l:change-preview-window(up:75%:border-bottom|right:100%:border-left|right:${PREVIEW_SIZE}%:border-left)")
+      --bind "ctrl-l:change-preview-window(up:75%:border-bottom|right:99%:border-left|right:${PREVIEW_SIZE}%:border-left)")
   [[ -z $sel ]] && return
 
   local -a files
@@ -235,7 +235,7 @@ do_local() {
       --bind "ctrl-d:execute(gum confirm 'Borrar {}?' && rm -f '$WALL_DIR'/{})+reload(find '$WALL_DIR' -maxdepth 1 -type f -printf '%T@\t%f\n' | sort -rn | cut -f2)" \
       --color="prompt:$ACCENT,pointer:$ACCENT,border:$ACCENT,header:$ACCENT" \
       --preview="$SELF __preview x '' '$WALL_DIR'/{}" --preview-window="right:${PREVIEW_SIZE}%:border-left" \
-      --bind "ctrl-l:change-preview-window(up:75%:border-bottom|right:100%:border-left|right:${PREVIEW_SIZE}%:border-left)")
+      --bind "ctrl-l:change-preview-window(up:75%:border-bottom|right:99%:border-left|right:${PREVIEW_SIZE}%:border-left)")
   [[ -z $sel ]] && return
   banner "Fondo"
   set_wallpaper "$WALL_DIR/$sel" && msg "✓ $sel aplicado" || \
