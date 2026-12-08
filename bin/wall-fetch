@@ -116,7 +116,11 @@ case ${1:-} in
       curl -s --max-time 10 -o "$img.part" "$3" && mv "$img.part" "$img"
     fi
     [[ -s $img ]] || { echo "Sin miniatura"; exit 0; }
-    w=$FZF_PREVIEW_COLUMNS h=$((FZF_PREVIEW_LINES - 2))
+    w=${FZF_PREVIEW_COLUMNS:-80} h=$(( ${FZF_PREVIEW_LINES:-24} - 2 ))
+    # kitty no dibuja imágenes de más de ~297 celdas con unicode placeholders
+    # (pasa en monitores ultrawide): se limita el área a 250x250
+    ((w > 250)) && w=250
+    ((h > 250)) && h=250
     if [[ $TERM == *kitty* ]] && command -v kitty >/dev/null; then
       kitty icat --clear --transfer-mode=memory --unicode-placeholder --stdin=no \
         --place="${w}x${h}@0x0" "$img" | sed '$d' | sed $'$s/$/\e[m/'
